@@ -5,6 +5,10 @@ import type { Contact, Customer, Item, LineView, PayStatus, Sale, SaleLine } fro
 import { dt, num, qtyFmt, slipNo, today, won } from '../lib/format'
 import { emptyLine, isBlank, recalc, TAX_TYPES, type CalcField } from '../lib/calc'
 import { EVIDENCE, PAY_STATUSES, PAYMENT_METHODS, SHIP_METHODS } from '../lib/options'
+import {
+  buildChecks, linesFromParsed, parseChatOrders, pickUnique, rankCustomers, rankItems,
+  type FocusTarget, type PasteMeta,
+} from '../lib/chatOrder'
 import { CustomerPicker, EmployeeSelect, ItemSearchModal } from '../components/pickers'
 import { Modal, PageTitle, PayBadge, useToast } from '../components/ui'
 
@@ -39,6 +43,14 @@ export default function SaleEntry() {
   const [busy, setBusy] = useState(false)
   const [names, setNames] = useState<Record<string, string>>({})
   const gridRef = useRef<HTMLTableElement>(null)
+  const [pasteOpen, setPasteOpen] = useState(false)
+  const [pasteText, setPasteText] = useState('')
+  const [paste, setPaste] = useState<PasteMeta>(null)
+  const [itemChoices, setItemChoices] = useState<Record<number, Item[]>>({})
+  const [customerChoices, setCustomerChoices] = useState<Customer[]>([])
+  const [masters, setMasters] = useState<{ items: Item[]; customers: Customer[] }>({ items: [], customers: [] })
+  const [dups, setDups] = useState<{ id: number; sale_no: number; sale_date: string; total: number }[]>([])
+  const pasteTa = useRef<HTMLTextAreaElement>(null)
 
   // 기존 전표 로드
   useEffect(() => {
@@ -86,6 +98,17 @@ export default function SaleEntry() {
     supabase.from('customer_contacts').select('*').eq('customer_id', h.customer_id).order('name').then(({ data }) => setContacts((data as Contact[]) ?? []))
   }, [h.customer_id])
 
+  useEffect(() => {
+    Promise.all([
+      supabase.from('item_stock').select('*').eq('active', true).order('name').limit(2000),
+      supabase.from('customers').select('*').eq('active', true).order('name').limit(2000),
+    ]).then(([it, cu]) => setMasters({ items: (it.data as Item[]) ?? [], customers: (cu.data as Customer[]) ?? [] }))
+  }, [])
+
+  useEffect(() => {
+    if (pasteOpen) window.setTimeout(() => pasteTa.current?.focus(), 30)
+  }, [pasteOpen])
+
   const refreshStock = async (ls: SaleLine[] = lines) => {
     const ids = [...new Set(ls.filter((l) => l.item_id).map((l) => l.item_id!))]
     if (!ids.length) return
@@ -103,6 +126,10 @@ export default function SaleEntry() {
       if (i === next.length - 1 && !isBlank(l)) next.push(emptyLine())
       return next
     })
+    if (paste && 'qty' in patch) setPaste((m) => m && ({ ...m, qtyGuessedRows: m.qtyGuessedRows.filter((r) => r !== i) }))
+    if (paste && ('unit_price' in patch || 'unit_price_vat' in patch || 'amount' in patch)) {
+      setPaste((m) => m && ({ ...m, priceFromTotalRows: m.priceFromTotalRows.filter((r) => r !== i) }))
+    }
   }
 
   const applyItem = (row: number, it: Item) => {
@@ -112,9 +139,12 @@ export default function SaleEntry() {
         ...next[row], item_id: it.id, item_code: it.code, item_name: it.name, spec: it.spec ?? '',
         track_stock: it.track_stock, stock_qty: it.stock_qty !== undefined ? Number(it.stock_qty) : null, purchase_price: Number(it.purchase_price),
       }
-      if (!num(l.unit_price) && Number(it.sale_price) > 0) l.unit_price = String(Number(it.sale_price))
-      if (!l.qty) l.qty = '1'
-      l = recalc(l, 'unit_price', h.tax_type)
+      if (num(l.amount)) l = recalc(l, 'amount', h.tax_type)
+      else {
+        if (!num(l.unit_price) && Number(it.sale_price) > 0) l.unit_price = String(Number(it.sale_price))
+        if (!l.qty) l.qty = '1'
+        l = recalc(l, 'unit_price', h.tax_type)
+      }
       next[row] = l
       if (row === next.length - 1) next.push(emptyLine())
       return next
@@ -156,6 +186,87 @@ export default function SaleEntry() {
     qty: a.qty + num(l.qty), supply: a.supply + num(l.supply), vat: a.vat + num(l.vat), amount: a.amount + num(l.amount),
   }), { qty: 0, supply: 0, vat: 0, amount: 0 }), [lines])
 
+  const checks = useMemo(() => {
+    const pasteForChecks: PasteMeta = paste && paste.shipDateVague && h.ship_date ? { ...paste, shipDateVague: false } : paste
+    return buildChecks({
+      customerName: h.customer_name, customerId: h.customer_id, shipDate: h.ship_date, payStatus: h.pay_status,
+      paymentMethod: h.payment_method, saleDate: h.sale_date, lines, lineAmountTotal: totals.amount,
+      savedId: saved?.id, paste: pasteForChecks, duplicates: dups, itemChoices, customerChoices,
+    })
+  }, [h.customer_name, h.customer_id, h.ship_date, h.pay_status, h.payment_method, h.sale_date, lines, totals.amount, saved?.id, paste, dups, itemChoices, customerChoices])
+
+  useEffect(() => {
+    if (!h.customer_name.trim() || !totals.amount) { setDups([]); return }
+    let q = supabase.from('sales').select('id,sale_no,sale_date,total').eq('sale_date', h.sale_date).eq('total', totals.amount)
+    q = h.customer_id ? q.eq('customer_id', h.customer_id) : q.eq('customer_name', h.customer_name)
+    const t = window.setTimeout(() => {
+      q.then(({ data }) => setDups(((data ?? []) as { id: number; sale_no: number; sale_date: string; total: number }[]).filter((d) => d.id !== saved?.id)))
+    }, 300)
+    return () => window.clearTimeout(t)
+  }, [h.customer_name, h.customer_id, h.sale_date, totals.amount, saved?.id])
+
+  const focusTarget = (f?: FocusTarget) => {
+    if (!f) return
+    if (f.field) {
+      const el = document.querySelector<HTMLInputElement>(`[data-f="${f.field}"]`)
+      el?.focus()
+      if (f.field === 'pay_status') el?.scrollIntoView({ block: 'center' })
+    }
+    if (f.row != null && f.col) { setCur(f.row); window.setTimeout(() => focusCell(f.row!, f.col!), 30) }
+  }
+
+  const applyParsedOrder = (text: string) => {
+    const { orders, error } = parseChatOrders(text, { today: h.sale_date || today() })
+    if (!orders.length) { toast(error || '주문 글을 읽지 못했습니다', true); return }
+    const order = orders[0]
+    const cuRank = rankCustomers(order.customerRaw, masters.customers)
+    const cuPick = pickUnique(cuRank)
+    const cuChoices = cuPick.unique ? [] : (cuPick.ambiguous.length ? cuPick.ambiguous : cuRank.slice(0, 6).map((r) => r.item))
+    setCustomerChoices(cuChoices)
+    setH((x) => ({
+      ...x,
+      customer_id: cuPick.unique?.id ?? null,
+      customer_name: cuPick.unique?.name ?? order.customerRaw,
+      payment_method: order.paymentMethod || x.payment_method,
+      pay_status: order.payStatus ?? x.pay_status,
+      evidence: order.evidence || x.evidence,
+      ship_date: order.shipDate,
+      memo: order.memo,
+    }))
+    const choices: Record<number, Item[]> = {}
+    const qtyGuessedRows: number[] = []
+    const priceFromTotalRows: number[] = []
+    const built: SaleLine[] = order.items.map((it, i) => {
+      let l = linesFromParsed({ ...order, items: [it] }, h.tax_type)[0]
+      const ranked = rankItems(it.rawName, masters.items)
+      const pick = pickUnique(ranked)
+      if (pick.unique) {
+        l = {
+          ...l, item_id: pick.unique.id, item_code: pick.unique.code, item_name: pick.unique.name,
+          spec: l.spec || pick.unique.spec || '', track_stock: pick.unique.track_stock,
+          stock_qty: pick.unique.stock_qty !== undefined ? Number(pick.unique.stock_qty) : null,
+          purchase_price: Number(pick.unique.purchase_price),
+        }
+        if (num(l.amount)) l = recalc(l, 'amount', h.tax_type)
+      } else {
+        choices[i] = pick.ambiguous.length ? pick.ambiguous : ranked.slice(0, 6).map((r) => r.item)
+      }
+      if (it.qtyGuessed) qtyGuessedRows.push(i)
+      if (it.priceFromTotal) priceFromTotalRows.push(i)
+      return l
+    })
+    setItemChoices(choices)
+    setLines(fill(built))
+    setPaste({
+      raw: text.trim(), statedTotal: order.statedTotal, qtyGuessedRows, priceFromTotalRows,
+      shipDateVague: order.shipDateVague, shipDateRaw: order.shipDateRaw,
+      payUnclearAtPaste: order.payUnclear, orderCount: orders.length,
+    })
+    setPasteOpen(false)
+    refreshStock(built)
+    toast('붙여넣은 글로 칸을 채웠습니다. 확인하고 저장하세요')
+  }
+
   const changeTax = (t: string) => {
     setH((x) => ({ ...x, tax_type: t }))
     setLines((cur) => cur.map((l) => (isBlank(l) ? l : recalc(l, num(l.unit_price) ? 'unit_price' : 'amount', t))))
@@ -164,6 +275,7 @@ export default function SaleEntry() {
   const reset = (keepDate = true) => {
     const d = keepDate ? h.sale_date : today()
     setH(newHeader(d)); setLines(fill([])); setSaved(null)
+    setPaste(null); setItemChoices({}); setCustomerChoices([]); setDups([])
     if (saleId) nav('/sales/new')
   }
 
@@ -172,8 +284,7 @@ export default function SaleEntry() {
     const real = lines.filter((l) => !isBlank(l))
     if (!h.customer_name.trim()) { toast('거래처를 입력하세요', true); return }
     if (!real.length) { toast('품목을 1개 이상 입력하세요', true); return }
-    const over = real.filter((l) => l.track_stock && l.stock_qty !== null && l.stock_qty !== undefined && !saved && num(l.qty) > l.stock_qty)
-    if (over.length && !confirm(`재고보다 많은 수량이 있습니다:\n${over.map((l) => `${l.item_name} (재고 ${qtyFmt(l.stock_qty)} / 판매 ${l.qty})`).join('\n')}\n\n그래도 저장할까요? (재고가 마이너스가 됩니다)`)) return
+    if (checks.length && !confirm(`확인할 것이 ${checks.length}건 있습니다:\n${checks.map((c) => '· ' + c.text).join('\n')}\n\n그래도 저장할까요?`)) return
     setBusy(true)
     const payload = real.map((l) => ({
       item_id: l.item_id, item_code: l.item_code, item_name: l.item_name, spec: l.spec, qty: num(l.qty), unit_price: num(l.unit_price),
@@ -190,8 +301,9 @@ export default function SaleEntry() {
     } else {
       toast(`저장되었습니다 (${slipNo(s.sale_date, s.sale_no)}) — 새 전표를 입력하세요`)
       setH(newHeader(h.sale_date)); setLines(fill([])); setNextNo(s.sale_no + 1)
+      setPaste(null); setItemChoices({}); setCustomerChoices([]); setDups([])
     }
-  }, [busy, lines, h, saved, toast])
+  }, [busy, lines, h, saved, toast, checks])
 
   const del = async () => {
     if (!saved || !confirm(`전표 ${slipNo(saved.sale_date, saved.sale_no)} 를 삭제할까요?\n재고관리 품목의 재고는 자동으로 되돌려집니다.`)) return
@@ -203,10 +315,19 @@ export default function SaleEntry() {
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if (e.key === 'F8') { e.preventDefault(); save() }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (pasteOpen) return
+        const t = e.target as HTMLElement | null
+        const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+        if (typing) return
+        e.preventDefault()
+        setPasteOpen(true)
+        if (navigator.clipboard?.readText) navigator.clipboard.readText().then((v) => { if (v) setPasteText(v) }).catch(() => {})
+      }
     }
     window.addEventListener('keydown', k)
     return () => window.removeEventListener('keydown', k)
-  }, [save])
+  }, [save, pasteOpen])
 
   const openHistory = async () => {
     if (!h.customer_name) { toast('거래처를 먼저 선택하세요', true); return }
@@ -254,6 +375,45 @@ export default function SaleEntry() {
       <PageTitle title={saved ? '판매수정' : '판매입력'}>
         {saved && <span className="muted">작성 {names[saved.created_by ?? ''] ?? ''} {dt(saved.created_at)} · 수정 {names[saved.updated_by ?? ''] ?? ''} {dt(saved.updated_at)}</span>}
       </PageTitle>
+      {paste && (
+        <div className="paste-banner">
+          <p className="paste-msg">붙여넣은 글로 채웠습니다 — 확인하고 저장(F8)하세요</p>
+          <div className="paste-raw">{paste.raw}</div>
+        </div>
+      )}
+      {checks.length > 0 && (
+        <div className="check-box">
+          <h3>확인할 것</h3>
+          <ul>
+            {checks.map((c) => (
+              <li key={c.id}>
+                <span onClick={() => focusTarget(c.focus)}>{c.text}</span>
+                {!!c.itemChoices?.length && (
+                  <div className="choices">
+                    {c.itemChoices.map((it) => (
+                      <button key={it.id} type="button" className="btn sm" onClick={() => {
+                        const row = c.focus?.row ?? 0
+                        applyItem(row, it)
+                        setItemChoices((m) => { const n = { ...m }; delete n[row]; return n })
+                      }}>{it.code} {it.name}</button>
+                    ))}
+                  </div>
+                )}
+                {!!c.customerChoices?.length && (
+                  <div className="choices">
+                    {c.customerChoices.map((cu) => (
+                      <button key={cu.id} type="button" className="btn sm" onClick={() => {
+                        pickCustomer(cu, cu.name)
+                        setCustomerChoices([])
+                      }}>{cu.code} {cu.name}</button>
+                    ))}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="form-grid">
         <div className="f"><label className="req">일자</label><div>
           <input type="date" className="inp w140" value={h.sale_date} onChange={(e) => setH({ ...h, sale_date: e.target.value || today() })} />
@@ -265,7 +425,7 @@ export default function SaleEntry() {
         </div></div>
         <div className="f"><label>담당자</label><div><EmployeeSelect value={h.employee_id} onChange={(v) => setH({ ...h, employee_id: v })} /></div></div>
         <div className="f"><label>결제방식</label><div>
-          <input className="inp w200" list="pm-list" value={h.payment_method} onChange={(e) => setH({ ...h, payment_method: e.target.value })} placeholder="예: 국민은행, 카드결제" />
+          <input data-f="payment_method" className="inp w200" list="pm-list" value={h.payment_method} onChange={(e) => setH({ ...h, payment_method: e.target.value })} placeholder="예: 국민은행, 카드결제" />
           <datalist id="pm-list">{PAYMENT_METHODS.map((p) => <option key={p} value={p} />)}</datalist>
         </div></div>
         <div className="f"><label>거래유형</label><div>
@@ -273,7 +433,7 @@ export default function SaleEntry() {
         </div></div>
         <div className="f"><label>적요</label><div><input className="inp grow" value={h.memo} onChange={(e) => setH({ ...h, memo: e.target.value })} /></div></div>
         <div className="f"><label>증빙여부</label><div>
-          <select className="inp w160" value={h.evidence} onChange={(e) => setH({ ...h, evidence: e.target.value })}>
+          <select data-f="evidence" className="inp w160" value={h.evidence} onChange={(e) => setH({ ...h, evidence: e.target.value })}>
             <option value="">선택</option>{EVIDENCE.map((t) => <option key={t}>{t}</option>)}
           </select>
         </div></div>
@@ -281,12 +441,12 @@ export default function SaleEntry() {
           <input className="inp w200" list="ct-list" value={h.contact_name} onChange={(e) => setH({ ...h, contact_name: e.target.value })} placeholder={contacts.length ? '선택 또는 입력' : '이름 입력'} />
           <datalist id="ct-list">{contacts.map((c) => <option key={c.id} value={c.name}>{[c.dept, c.phone].filter(Boolean).join(' ')}</option>)}</datalist>
         </div></div>
-        <div className="f"><label>발송일</label><div><input type="date" className="inp w140" value={h.ship_date} onChange={(e) => setH({ ...h, ship_date: e.target.value })} /></div></div>
+        <div className="f"><label>발송일</label><div><input data-f="ship_date" type="date" className="inp w140" value={h.ship_date} onChange={(e) => setH({ ...h, ship_date: e.target.value })} /></div></div>
         <div className="f"><label>배송방법</label><div>
           <input className="inp w200" list="sm-list" value={h.ship_method} onChange={(e) => setH({ ...h, ship_method: e.target.value })} />
           <datalist id="sm-list">{SHIP_METHODS.map((p) => <option key={p} value={p} />)}</datalist>
         </div></div>
-        <div className="f full"><label>결제여부</label><div>
+        <div className="f full"><label>결제여부</label><div data-f="pay_status">
           {PAY_STATUSES.map((p) => (
             <label key={p} className="radio"><input type="radio" name="pay" checked={h.pay_status === p} onChange={() => setH({ ...h, pay_status: p })} />{p}</label>
           ))}
@@ -296,6 +456,7 @@ export default function SaleEntry() {
 
       <div style={{ height: 10 }} />
       <div className="toolbar">
+        <button className="btn sm primary" onClick={() => { setPasteText(''); setPasteOpen(true) }}>채팅 글 붙여넣기</button>
         <button className="btn sm" onClick={() => setFinder({ row: cur, q: lines[cur]?.item_name || lines[cur]?.item_code || '' })}>찾기 <span className="key">F2</span></button>
         <button className="btn sm" onClick={openHistory}>거래내역보기</button>
         <button className="btn sm" onClick={() => { refreshStock(); toast('현재 재고를 불러왔습니다') }}>재고불러오기</button>
@@ -350,6 +511,21 @@ export default function SaleEntry() {
         {saved && <button className="btn lg danger" onClick={del}>삭제</button>}
       </div>
 
+      {pasteOpen && (
+        <Modal title="채팅 글 붙여넣기" onClose={() => setPasteOpen(false)}
+          footer={<>
+            <span className="muted" style={{ marginRight: 'auto' }}>모달에서 Ctrl+V로 붙여넣을 수 있습니다</span>
+            <button className="btn" onClick={() => setPasteOpen(false)}>닫기</button>
+            <button className="btn primary" onClick={() => applyParsedOrder(pasteText)}>칸 채우기</button>
+          </>}>
+          <p className="paste-hint">네이버웍스 채팅방의 주문 글을 복사해서 붙여넣어 주세요. 거래처·금액·내역·결제·출고일·세금계산서를 읽어 판매입력 칸을 채웁니다.</p>
+          <p className="paste-hint">예) 김나연 : 40,750원(블랙프린트 : 32,750원, 인쇄비용 : 5,000원, 배송비 : 3,000원), 기업은행, 11/26 출고 / 세금계산서 발행</p>
+          <textarea ref={pasteTa} className="inp paste-ta" value={pasteText} onChange={(e) => setPasteText(e.target.value)}
+            placeholder="채팅 글을 여기에 붙여넣으세요" onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); applyParsedOrder(pasteText) }
+            }} />
+        </Modal>
+      )}
       {finder && <ItemSearchModal initial={finder.q} onClose={() => setFinder(null)} onPick={(it) => applyItem(finder.row, it)} />}
       {history && <HistoryModal rows={history} name={h.customer_name} onClose={() => setHistory(null)} onCopy={copyFromHistory} />}
       {profit && <ProfitModal lines={lines.filter((l) => !isBlank(l))} onClose={() => setProfit(false)} />}

@@ -54,7 +54,7 @@ export function CustomerPicker({ value, onSelect, placeholder, autoFocus }: {
   return (
     <span className="picker">
       <input className="inp w80" value={code} readOnly placeholder="코드" tabIndex={-1} />
-      <input className="inp w260" value={text} placeholder={placeholder ?? '거래처명/코드 입력 후 선택'} autoFocus={autoFocus}
+      <input data-f="customer_name" className="inp w260" value={text} placeholder={placeholder ?? '거래처명/코드 입력 후 선택'} autoFocus={autoFocus}
         onChange={(e) => { setText(e.target.value); search(e.target.value); onSelect(null, e.target.value) }}
         onFocus={() => search(text && !value.id ? text : '')}
         onBlur={() => window.setTimeout(() => setOpen(false), 180)}
