@@ -34,7 +34,7 @@ export function CustomerPicker({ value, onSelect, placeholder, autoFocus }: {
   const [hl, setHl] = useState(0)
   const [code, setCode] = useState('')
   const timer = useRef<number>(0)
-  useEffect(() => { setText(value.name) }, [value.name])
+  useEffect(() => { setText(value.name); setOpen(false) }, [value.name])
   useEffect(() => {
     if (!value.id) { setCode(''); return }
     supabase.from('customers').select('code').eq('id', value.id).maybeSingle().then(({ data }) => setCode(data?.code ?? ''))

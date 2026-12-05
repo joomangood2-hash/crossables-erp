@@ -392,6 +392,15 @@ export type PasteMeta = {
   orderCount: number
 } | null
 
+function hasBatchim(s: string) {
+  const last = s[s.length - 1]
+  if (!last) return false
+  const c = last.charCodeAt(0)
+  return c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 !== 0
+}
+function eun(s: string) { return hasBatchim(s) ? '이(가)' : '는' }
+function wa(s: string) { return hasBatchim(s) ? '과' : '와' }
+
 export type CheckCtx = {
   customerName: string
   customerId: number | null
@@ -419,7 +428,7 @@ export function buildChecks(ctx: CheckCtx): CheckItem[] {
   if (ctx.customerName.trim() && !ctx.customerId) {
     out.push({
       id: 'customer',
-      text: `거래처 ‘${ctx.customerName}’이(가) 등록되어 있지 않습니다. 선택하거나 이름만 저장됩니다.`,
+      text: `거래처 ‘${ctx.customerName}’${eun(ctx.customerName)} 등록되어 있지 않습니다. 선택하거나 이름만 저장됩니다.`,
       focus: { field: 'customer_name' },
       customerChoices: ctx.customerChoices,
     })
@@ -429,7 +438,7 @@ export function buildChecks(ctx: CheckCtx): CheckItem[] {
     if (l.item_name.trim() && !l.item_id) {
       out.push({
         id: `item-${i}`,
-        text: `‘${l.item_name}’과 맞는 품목을 찾지 못했습니다.`,
+        text: `‘${l.item_name}’${wa(l.item_name)} 맞는 품목을 찾지 못했습니다.`,
         focus: { row: i, col: 'item_name' },
         itemChoices: ctx.itemChoices?.[i],
       })
